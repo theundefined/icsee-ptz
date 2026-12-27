@@ -76,6 +76,7 @@ class ICSeeDevice:
         self.connected = False
         self._auth_failures = 0  # rejected reconnects in a row
         self.device_type: str | None = None  # IPC, NVR, ... as the login says
+        self._password_is_hash = False  # see _looks_like_hash
         self._lock = asyncio.Lock()
         # One login at a time: some firmware answers Ret 105 to the second of two
         # logins that arrive together (reconnect loop and a command reset).
@@ -85,8 +86,24 @@ class ICSeeDevice:
         self._connection_callbacks: list[Callable[[], None]] = []
 
     def _new_cam(self) -> DVRIPCam:
-        return DVRIPCam(
+        cam = DVRIPCam(
             self.host, port=self.port, user=self.username, password=self.password
+        )
+        if self._password_is_hash:
+            cam.hash_pass = self.password
+        return cam
+
+    @property
+    def _looks_like_hash(self) -> bool:
+        """The password may already be a Sofia hash.
+
+        ONVIF hands out the login of the camera's automatic account inside the
+        RTSP address, with the hash in place of the password.
+        """
+        return (
+            len(self.password) == 8
+            and self.password.isascii()
+            and self.password.isalnum()
         )
 
     @property
@@ -94,13 +111,27 @@ class ICSeeDevice:
         """The camera rejected the stored login too often: ask for it again."""
         return self._auth_failures >= AUTH_FAILED_LIMIT
 
+    async def _try_login(self, cam: DVRIPCam, keepalive: bool) -> bool:
+        try:
+            await cam.connect(timeout=10)
+        except SomethingIsWrongWithCamera as err:
+            raise CannotConnect(str(err)) from err
+        return await cam.login(asyncio.get_running_loop(), keepalive=keepalive)
+
     async def _login(self, cam: DVRIPCam, *, keepalive: bool = True) -> None:
         async with self._login_lock:
-            try:
-                await cam.connect(timeout=10)
-            except SomethingIsWrongWithCamera as err:
-                raise CannotConnect(str(err)) from err
-            if not await cam.login(asyncio.get_running_loop(), keepalive=keepalive):
+            logged_in = await self._try_login(cam, keepalive)
+            if (
+                not logged_in
+                and cam.login_ret in AUTH_FAILED_RETS
+                and not self._password_is_hash
+                and self._looks_like_hash
+            ):
+                cam.close()
+                cam.hash_pass = self.password
+                logged_in = await self._try_login(cam, keepalive)
+                self._password_is_hash = logged_in  # skip the failing login next time
+            if not logged_in:
                 cam.close()
                 if cam.login_ret is None:
                     raise CannotConnect("No reply to login")

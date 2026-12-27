@@ -8,7 +8,8 @@ import struct
 import pytest
 
 from custom_components.icsee_ptz import device as device_module
-from custom_components.icsee_ptz.device import CannotConnect, ICSeeDevice
+from custom_components.icsee_ptz.asyncio_dvrip import DVRIPCam
+from custom_components.icsee_ptz.device import AuthFailed, CannotConnect, ICSeeDevice
 
 HEADER = struct.Struct("<BB2xII2xHI")
 
@@ -22,6 +23,8 @@ class Peer:
     def __init__(self):
         self.drop_code = None
         self.logins = 0
+        self.stored_hash = None  # reject any other login, when set
+        self.rejected = 0
         self.alarm = None
         self.ack_alarm = True
         self.heartbeats = asyncio.Queue()
@@ -35,11 +38,17 @@ class Peer:
                 _, _, _, sequence, code, length = HEADER.unpack(
                     await reader.readexactly(20)
                 )
-                await reader.readexactly(length)
+                body = await reader.readexactly(length)
                 if code == self.drop_code:
                     continue
                 reply = {"Ret": 100}
-                if code == 1000:
+                if code == 1000 and self.stored_hash not in (
+                    None,
+                    json.loads(body[:-2])["PassWord"],
+                ):
+                    self.rejected += 1
+                    reply = {"Ret": 203}
+                elif code == 1000:
                     self.logins += 1
                     session = self.logins
                     reply.update(SessionID=f"0x{session:08X}", AliveInterval=0.04)
@@ -167,3 +176,50 @@ async def test_peer_closes_alarm_while_idle(sessions):
     assert camera.dvrip is command
     assert camera.dvrip_alarm is not old_alarm
     assert peer.logins == 3
+
+
+@pytest.fixture
+async def peer(socket_enabled):
+    peer = Peer()
+    server = await asyncio.start_server(peer.serve, "127.0.0.1", 0)
+    peer.port = server.sockets[0].getsockname()[1]
+    yield peer
+    server.close()
+    for writer in list(peer.writers):
+        writer.close()
+    await server.wait_closed()
+
+
+async def test_password_that_is_already_a_hash(peer):
+    """The login found in the ONVIF stream address works as it is."""
+    peer.stored_hash = "aB3dE6gH"
+    camera = ICSeeDevice("127.0.0.1", peer.port, "test", "aB3dE6gH")
+    try:
+        await camera.async_connect()
+        assert camera.connected
+        # only the first login tries the wrong form
+        assert (peer.rejected, peer.logins) == (1, 2)
+    finally:
+        camera.close()
+
+
+async def test_normal_password_is_hashed(peer):
+    peer.stored_hash = DVRIPCam.sofia_hash(None, "password")
+    camera = ICSeeDevice("127.0.0.1", peer.port, "test", "password")
+    try:
+        await camera.async_connect()
+        assert peer.rejected == 0
+    finally:
+        camera.close()
+
+
+@pytest.mark.parametrize(("password", "attempts"), [("wrongone", 2), ("not a hash", 1)])
+async def test_wrong_password_is_still_rejected(peer, password, attempts):
+    peer.stored_hash = "aB3dE6gH"
+    camera = ICSeeDevice("127.0.0.1", peer.port, "test", password)
+    try:
+        with pytest.raises(AuthFailed):
+            await camera.async_connect()
+        assert peer.rejected == attempts
+    finally:
+        camera.close()
